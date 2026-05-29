@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>角色卡任务表格规范化工具</title>
+<style>
+  :root { --bg:#0f1117; --card:#1a1d27; --line:#2a2e3b; --fg:#e6e8ee; --muted:#9aa0b0; --accent:#7c8cff; --ok:#3ecf8e; --err:#ff6b6b; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--fg); line-height:1.6; }
+  .wrap { max-width:860px; margin:0 auto; padding:32px 20px 80px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  .sub { color:var(--muted); font-size:14px; margin-bottom:24px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:20px; margin-bottom:18px; }
+  .label { font-size:13px; color:var(--muted); margin-bottom:8px; font-weight:600; }
+  #drop { border:2px dashed var(--line); border-radius:12px; padding:34px; text-align:center; cursor:pointer; transition:.15s; color:var(--muted); }
+  #drop.hover { border-color:var(--accent); background:rgba(124,140,255,.08); color:var(--fg); }
+  #drop.has-file { border-color:var(--ok); color:var(--fg); }
+  input[type=password], textarea { width:100%; background:#11131b; border:1px solid var(--line); border-radius:10px; color:var(--fg); padding:12px; font-size:14px; font-family:inherit; }
+  textarea { min-height:280px; resize:vertical; line-height:1.7; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .grid .row { display:flex; align-items:center; gap:8px; }
+  .grid .row label { width:120px; font-size:13px; color:var(--muted); }
+  select { flex:1; background:#11131b; border:1px solid var(--line); border-radius:8px; color:var(--fg); padding:7px; font-size:13px; }
+  button { background:var(--accent); color:#fff; border:0; border-radius:10px; padding:13px 22px; font-size:15px; font-weight:600; cursor:pointer; width:100%; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .hint { font-size:12px; color:var(--muted); margin-top:8px; }
+  #status { margin-top:14px; font-size:14px; min-height:22px; }
+  .ok { color:var(--ok); } .err { color:var(--err); }
+  a.dl { display:inline-block; margin-top:10px; color:var(--accent); font-weight:600; }
+  .spin { display:inline-block; width:14px; height:14px; border:2px solid var(--muted); border-top-color:var(--accent); border-radius:50%; animation:s .7s linear infinite; vertical-align:-2px; margin-right:6px; }
+  @keyframes s { to { transform:rotate(360deg); } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>角色卡任务表格规范化工具</h1>
+  <div class="sub">拖入 .xlsx → 确认列映射 → 编辑格式规范 → 用 Claude 改写并下载结果</div>
+
+  <div class="card">
+    <div class="label">1. 上传任务表（.xlsx）</div>
+    <div id="drop">把 Excel 文件拖到这里，或点击选择</div>
+    <input id="fileInput" type="file" accept=".xlsx" style="display:none">
+  </div>
+
+  <div class="card" id="mapCard" style="display:none">
+    <div class="label">2. 列映射（已自动识别，可手动调整）</div>
+    <div class="grid" id="mapGrid"></div>
+    <div class="hint">把每个逻辑字段对应到表格里的真实列；选「(无)」表示该字段不存在。</div>
+  </div>
+
+  <div class="card">
+    <div class="label">3. 格式规范 prompt 模块（可随时编辑）</div>
+    <textarea id="rules" placeholder="加载中…"></textarea>
+  </div>
+
+  <div class="card">
+    <div class="label">4. Anthropic API Key</div>
+    <input id="apiKey" type="password" placeholder="sk-ant-...（也可在服务器设置环境变量 ANTHROPIC_API_KEY）">
+    <div class="hint">Key 只用于本次请求，不会被保存。</div>
+  </div>
+
+  <button id="runBtn" disabled>开始处理并下载</button>
+  <div id="status"></div>
+</div>
+
+<script>
+let fileBytes = null, fileName = null, headers = [];
+const FIELDS = [
+  ["name","角色名"],["scenario","scenario"],["greeting","greeting"],["intro","intro"],
+  ["character_prompt","角色 prompt"],["zodiac","星座"],["mbti","MBTI"],["birthday","生日"]
+];
+
+const drop = document.getElementById('drop');
+const fileInput = document.getElementById('fileInput');
+const runBtn = document.getElementById('runBtn');
+const statusEl = document.getElementById('status');
+
+drop.onclick = () => fileInput.click();
+['dragover','dragenter'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.add('hover'); }));
+['dragleave','drop'].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.remove('hover'); }));
+drop.addEventListener('drop', ev => { if (ev.dataTransfer.files[0]) handleFile(ev.dataTransfer.files[0]); });
+fileInput.onchange = () => { if (fileInput.files[0]) handleFile(fileInput.files[0]); };
+
+async function handleFile(f) {
+  if (!f.name.toLowerCase().endsWith('.xlsx')) { setStatus('请上传 .xlsx 文件', 'err'); return; }
+  fileBytes = f; fileName = f.name;
+  drop.classList.add('has-file');
+  drop.textContent = '已选择：' + f.name;
+  setStatus('正在识别表头…');
+  const fd = new FormData(); fd.append('file', f);
+  try {
+    const r = await fetch('/detect-columns', { method:'POST', body:fd });
+    if (!r.ok) throw new Error((await r.json()).detail || '识别失败');
+    const data = await r.json();
+    headers = data.headers;
+    renderMapping(data.mapping);
+    setStatus('表头识别完成，请确认列映射', 'ok');
+    runBtn.disabled = false;
+  } catch (e) { setStatus('识别失败：' + e.message, 'err'); }
+}
+
+function renderMapping(mapping) {
+  const grid = document.getElementById('mapGrid');
+  grid.innerHTML = '';
+  FIELDS.forEach(([key, label]) => {
+    const row = document.createElement('div'); row.className = 'row';
+    const lab = document.createElement('label'); lab.textContent = label;
+    const sel = document.createElement('select'); sel.dataset.field = key;
+    const none = document.createElement('option'); none.value = ''; none.textContent = '(无)'; sel.appendChild(none);
+    headers.forEach((h, i) => {
+      const o = document.createElement('option'); o.value = i; o.textContent = (h || ('列'+(i+1)));
+      if (mapping[key] === i) o.selected = true;
+      sel.appendChild(o);
+    });
+    row.appendChild(lab); row.appendChild(sel); grid.appendChild(row);
+  });
+  document.getElementById('mapCard').style.display = 'block';
+}
+
+function collectMapping() {
+  const m = {};
+  document.querySelectorAll('#mapGrid select').forEach(s => {
+    m[s.dataset.field] = s.value === '' ? null : parseInt(s.value, 10);
+  });
+  return m;
+}
+
+function setStatus(msg, cls) { statusEl.className = cls || ''; statusEl.innerHTML = msg; }
+
+// 加载默认规范
+fetch('/default-rules').then(r => r.json()).then(d => {
+  document.getElementById('rules').value = d.rules;
+}).catch(() => { document.getElementById('rules').placeholder = '加载默认规范失败，可手动填写'; });
+
+runBtn.onclick = async () => {
+  if (!fileBytes) { setStatus('请先上传文件', 'err'); return; }
+  const rules = document.getElementById('rules').value.trim();
+  if (!rules) { setStatus('请填写格式规范', 'err'); return; }
+  const apiKey = document.getElementById('apiKey').value.trim();
+
+  runBtn.disabled = true;
+  setStatus('<span class="spin"></span>正在调用 Claude 改写，行数多时可能要等几分钟…');
+
+  const fd = new FormData();
+  fd.append('file', fileBytes);
+  fd.append('rules', rules);
+  fd.append('mapping', JSON.stringify(collectMapping()));
+  if (apiKey) fd.append('api_key', apiKey);
+
+  try {
+    const r = await fetch('/process', { method:'POST', body:fd });
+    if (!r.ok) {
+      let msg = '处理失败';
+      try { msg = (await r.json()).detail || msg; } catch(e){}
+      throw new Error(msg);
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = 'result.zip';
+    document.body.appendChild(a); a.click(); a.remove();
+    setStatus('✅ 处理完成，已开始下载（含「已规范化_任务表」与「AI推断补充清单」）', 'ok');
+  } catch (e) {
+    setStatus('处理失败：' + e.message, 'err');
+  } finally {
+    runBtn.disabled = false;
+  }
+};
+</script>
+</body>
+</html>

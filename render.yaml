@@ -1,0 +1,13 @@
+# Render 蓝图（Blueprint）。把仓库推到 GitHub 后，在 Render 选 "New +" → "Blueprint"
+# 选中这个仓库即可自动按此配置建服务。
+services:
+  - type: web
+    name: charactercard-formatter
+    runtime: docker
+    plan: free          # 免费档；闲置会休眠，首次访问稍慢。需常驻可改 starter
+    region: singapore    # 离中国较近；也可改 oregon / frankfurt 等
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: ANTHROPIC_API_KEY
+        sync: false      # 不写进仓库；部署后在 Render 后台手动填，安全
